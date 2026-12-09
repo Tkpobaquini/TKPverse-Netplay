@@ -1,5 +1,8 @@
 use axum::{
-    extract::{Query, State},
+    extract::{Query, Request, State},
+    http::{header::ORIGIN, HeaderValue, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::get,
     Json, Router,
 };
@@ -10,13 +13,31 @@ use socketioxide::{
     SocketIo,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::RwLock;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
+use tracing::{info, warn};
+
+const DEFAULT_MAX_ROOMS: usize = 50;
+const MAX_ROOM_ID_LEN: usize = 128;
+const MAX_PLAYER_ID_LEN: usize = 128;
+const MAX_ROOM_NAME_LEN: usize = 80;
+const MAX_PLAYER_NAME_LEN: usize = 48;
+const MAX_GAME_ID_LEN: usize = 64;
+const MAX_DOMAIN_LEN: usize = 128;
+const MAX_PASSWORD_LEN: usize = 128;
+const MAX_PLAYERS_PER_ROOM: usize = 16;
+const MAX_PEERS_PER_ROOM: usize = 64;
+
+const MAX_SIGNAL_PAYLOAD_BYTES: usize = 64 * 1024;
+const MAX_DATA_MESSAGE_BYTES: usize = 256 * 1024;
+const MAX_SNAPSHOT_BYTES: usize = 256 * 1024;
+const MAX_INPUT_BYTES: usize = 4 * 1024;
+const MAX_CHAT_RAW_BYTES: usize = 8 * 1024;
 
 #[derive(Debug, Clone)]
 struct SocketIndex {
@@ -48,6 +69,12 @@ struct AppState {
     rooms: Arc<RwLock<HashMap<String, Room>>>,
     index: Arc<RwLock<HashMap<String, SocketIndex>>>,
     games: Arc<RwLock<HashMap<String, Value>>>,
+    max_rooms: usize,
+}
+
+#[derive(Clone)]
+struct OriginConfig {
+    allowed: Arc<HashSet<String>>,
 }
 
 #[derive(Deserialize)]
@@ -99,12 +126,110 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+fn normalize_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        Some(lower)
+    } else {
+        None
+    }
+}
+
+fn parse_allowed_origins() -> (Vec<HeaderValue>, HashSet<String>) {
+    let raw = std::env::var("ALLOWED_ORIGINS").unwrap_or_default();
+    let mut header_values = Vec::new();
+    let mut normalized_set = HashSet::new();
+
+    for part in raw.split(',') {
+        let Some(norm) = normalize_origin(part) else {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                warn!(
+                    origin = trimmed,
+                    "Ignoring invalid ALLOWED_ORIGINS entry (must start with http:// or https://)"
+                );
+            }
+            continue;
+        };
+
+        if normalized_set.insert(norm.clone()) {
+            match HeaderValue::from_str(&norm) {
+                Ok(hv) => header_values.push(hv),
+                Err(_) => {
+                    warn!(
+                        origin = norm.as_str(),
+                        "Ignoring ALLOWED_ORIGINS entry with invalid HTTP header characters"
+                    );
+                    normalized_set.remove(&norm);
+                }
+            }
+        }
+    }
+
+    (header_values, normalized_set)
+}
+
+fn parse_max_rooms() -> usize {
+    match std::env::var("MAX_ROOMS") {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return DEFAULT_MAX_ROOMS;
+            }
+            match trimmed.parse::<usize>() {
+                Ok(n) if n > 0 => n,
+                _ => {
+                    warn!(
+                        value = trimmed,
+                        default = DEFAULT_MAX_ROOMS,
+                        "Invalid MAX_ROOMS value; falling back to default"
+                    );
+                    DEFAULT_MAX_ROOMS
+                }
+            }
+        }
+        Err(_) => DEFAULT_MAX_ROOMS,
+    }
+}
+
+fn sanitize_limited_text(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+fn sanitize_identifier(raw: &str, max_chars: usize) -> String {
+    let cleaned = sanitize_limited_text(raw, max_chars);
+    if cleaned.chars().any(char::is_whitespace) {
+        cleaned.split_whitespace().collect::<Vec<_>>().join("")
+    } else {
+        cleaned
+    }
+}
+
 fn normalize_password(p: Option<String>) -> Option<String> {
-    let p = p?.trim().to_string();
-    if p.is_empty() || p.eq_ignore_ascii_case("none") {
+    let raw = p?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    let clean: String = trimmed
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_PASSWORD_LEN)
+        .collect();
+    if clean.is_empty() {
         None
     } else {
-        Some(p)
+        Some(clean)
     }
 }
 
@@ -129,18 +254,69 @@ fn value_to_string_lossy(x: &Value) -> Option<String> {
     }
 }
 
+fn json_byte_len(v: &Value) -> usize {
+    serde_json::to_vec(v).map(|bytes| bytes.len()).unwrap_or(usize::MAX)
+}
+
+async fn enforce_allowed_origins(
+    State(origin_cfg): State<OriginConfig>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if origin_cfg.allowed.is_empty() {
+        return next.run(req).await;
+    }
+
+    let path = req.uri().path();
+    let is_socketio = path.starts_with("/socket.io");
+    let origin_header = req.headers().get(ORIGIN).and_then(|v| v.to_str().ok());
+
+    if let Some(raw_origin) = origin_header {
+        let is_allowed = normalize_origin(raw_origin)
+            .map(|norm| origin_cfg.allowed.contains(&norm))
+            .unwrap_or(false);
+
+        if !is_allowed {
+            warn!(
+                path = path,
+                origin = raw_origin,
+                "Blocked request from unauthorized Origin"
+            );
+            return (StatusCode::FORBIDDEN, "Origin not allowed").into_response();
+        }
+    } else if is_socketio {
+        warn!(
+            path = path,
+            "Blocked Socket.IO handshake without Origin header"
+        );
+        return (StatusCode::FORBIDDEN, "Origin header required").into_response();
+    }
+
+    next.run(req).await
+}
+
 async fn list_rooms(
     Query(q): Query<ListQuery>,
     State(state): State<AppState>,
 ) -> Json<HashMap<String, RoomInfo>> {
-    let Some(dom) = q.domain else { return Json(HashMap::new()); };
-    let Some(gid) = q.game_id else { return Json(HashMap::new()); };
+    let Some(dom) = q.domain else {
+        return Json(HashMap::new());
+    };
+    let Some(gid) = q.game_id else {
+        return Json(HashMap::new());
+    };
+
+    let clean_dom = sanitize_limited_text(&dom, MAX_DOMAIN_LEN);
+    let clean_gid = sanitize_limited_text(&gid, MAX_GAME_ID_LEN);
+    if clean_dom.is_empty() || clean_gid.is_empty() {
+        return Json(HashMap::new());
+    }
 
     let rooms = state.rooms.read().await;
     let mut out = HashMap::new();
 
     for (session_id, room) in rooms.iter() {
-        if room.domain != dom || room.game_id != gid {
+        if room.domain != clean_dom || room.game_id != clean_gid {
             continue;
         }
 
@@ -175,7 +351,11 @@ async fn games(State(state): State<AppState>) -> Json<HashMap<String, Value>> {
 fn collect_socket_ids(players: &HashMap<String, Value>) -> Vec<String> {
     players
         .values()
-        .filter_map(|p| p.get("socketId").and_then(|v| v.as_str()).map(|s| s.to_string()))
+        .filter_map(|p| {
+            p.get("socketId")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        })
         .collect()
 }
 
@@ -185,8 +365,9 @@ async fn emit_to_sockets_including_self(
     event: &str,
     payload: &Value,
 ) {
+    let me = s.id.to_string();
     for sid in socket_ids {
-        if sid == &s.id.to_string() {
+        if sid == &me {
             let _ = s.emit(event, payload);
         } else {
             let _ = s.to(sid.clone()).emit(event, payload).await;
@@ -212,13 +393,13 @@ async fn leave_internal(s: &SocketRef, state: &AppState) {
     let sid = s.id.to_string();
 
     let idx = {
-        let index = state.index.read().await;
-        index.get(&sid).cloned()
+        let mut index = state.index.write().await;
+        index.remove(&sid)
     };
     let Some(idx) = idx else { return };
 
-    let session_id = idx.session_id.clone();
-    let player_id = idx.player_id.clone();
+    let session_id = idx.session_id;
+    let player_id = idx.player_id;
 
     let mut players_snapshot: HashMap<String, Value> = HashMap::new();
     let mut socket_ids_snapshot: Vec<String> = vec![];
@@ -272,12 +453,33 @@ async fn leave_internal(s: &SocketRef, state: &AppState) {
         emit_to_sockets_excluding_self(s, &socket_ids_snapshot, "users-updated", &payload).await;
     }
 
-    {
-        let mut index = state.index.write().await;
-        index.remove(&sid);
-    }
-
     let _ = s.leave(session_id);
+}
+
+fn build_sanitized_player_extra(
+    raw_extra: &Value,
+    session_id: &str,
+    player_id: &str,
+    room_name: &str,
+    game_id: &str,
+    domain: &str,
+    socket_id: &str,
+) -> Value {
+    let player_name = v_to_string_lossy(raw_extra, "player_name")
+        .or_else(|| v_to_string_lossy(raw_extra, "playerName"))
+        .map(|s| sanitize_limited_text(&s, MAX_PLAYER_NAME_LEN))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Player".to_string());
+
+    json!({
+        "domain": domain,
+        "game_id": game_id,
+        "room_name": room_name,
+        "player_name": player_name,
+        "userid": player_id,
+        "sessionid": session_id,
+        "socketId": socket_id,
+    })
 }
 
 async fn on_connect(socket: SocketRef) {
@@ -289,38 +491,75 @@ async fn on_connect(socket: SocketRef) {
          Data::<OpenRoomData>(data),
          SocketState::<AppState>(state),
          ack: AckSender| async move {
-            let mut extra = data.extra.unwrap_or_else(|| json!({}));
+            let extra = data.extra.unwrap_or_else(|| json!({}));
             if !extra.is_object() {
-                extra = json!({});
+                let _ = ack.send(&("Invalid extra payload",));
+                return;
             }
 
-            let session_id = v_to_string_lossy(&extra, "sessionid").unwrap_or_default();
-            let player_id = v_to_string_lossy(&extra, "userid")
+            let raw_session_id = v_to_string_lossy(&extra, "sessionid").unwrap_or_default();
+            let raw_player_id = v_to_string_lossy(&extra, "userid")
                 .or_else(|| v_to_string_lossy(&extra, "playerId"))
                 .unwrap_or_default();
+
+            let session_id = sanitize_identifier(&raw_session_id, MAX_ROOM_ID_LEN);
+            let player_id = sanitize_identifier(&raw_player_id, MAX_PLAYER_ID_LEN);
 
             if session_id.is_empty() || player_id.is_empty() {
                 let _ = ack.send(&("Invalid data: sessionId and playerId required",));
                 return;
             }
 
+            // Evita salas huérfanas si el mismo socket cambia de sala sin leave-room previo
+            leave_internal(&s, &state).await;
+
             let room_name = v_to_string_lossy(&extra, "room_name")
+                .map(|n| sanitize_limited_text(&n, MAX_ROOM_NAME_LEN))
+                .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| format!("Room {}", session_id));
 
-            let game_id = v_to_string_lossy(&extra, "game_id").unwrap_or_else(|| "default".into());
-            let domain = v_to_string_lossy(&extra, "domain").unwrap_or_else(|| "unknown".into());
-            let max_players = data.max_players.unwrap_or(4);
+            let game_id = v_to_string_lossy(&extra, "game_id")
+                .map(|g| sanitize_identifier(&g, MAX_GAME_ID_LEN))
+                .filter(|g| !g.is_empty())
+                .unwrap_or_else(|| "default".into());
+
+            let domain = v_to_string_lossy(&extra, "domain")
+                .map(|d| sanitize_identifier(&d, MAX_DOMAIN_LEN))
+                .filter(|d| !d.is_empty())
+                .unwrap_or_else(|| "unknown".into());
+
+            let max_players = data.max_players.unwrap_or(4).clamp(1, MAX_PLAYERS_PER_ROOM);
             let password = normalize_password(data.password);
 
-            extra["socketId"] = json!(s.id.to_string());
+            let sanitized_extra = build_sanitized_player_extra(
+                &extra,
+                &session_id,
+                &player_id,
+                &room_name,
+                &game_id,
+                &domain,
+                &s.id.to_string(),
+            );
 
             let mut players = HashMap::new();
-            players.insert(player_id.clone(), extra);
+            players.insert(player_id.clone(), sanitized_extra);
 
             {
                 let mut rooms = state.rooms.write().await;
+                rooms.retain(|_, r| !r.players.is_empty());
+
                 if rooms.contains_key(&session_id) {
                     let _ = ack.send(&("Room already exists",));
+                    return;
+                }
+
+                if rooms.len() >= state.max_rooms {
+                    warn!(
+                        active_rooms = rooms.len(),
+                        max_rooms = state.max_rooms,
+                        "Rejected open-room because MAX_ROOMS limit was reached"
+                    );
+                    let _ = ack.send(&("Server room limit reached",));
                     return;
                 }
 
@@ -367,20 +606,26 @@ async fn on_connect(socket: SocketRef) {
          Data::<JoinRoomData>(data),
          SocketState::<AppState>(state),
          ack: AckSender| async move {
-            let mut extra = data.extra.unwrap_or_else(|| json!({}));
+            let extra = data.extra.unwrap_or_else(|| json!({}));
             if !extra.is_object() {
-                extra = json!({});
+                let _ = ack.send(&("Invalid extra payload",));
+                return;
             }
 
-            let session_id = v_to_string_lossy(&extra, "sessionid").unwrap_or_default();
-            let player_id = v_to_string_lossy(&extra, "userid")
+            let raw_session_id = v_to_string_lossy(&extra, "sessionid").unwrap_or_default();
+            let raw_player_id = v_to_string_lossy(&extra, "userid")
                 .or_else(|| v_to_string_lossy(&extra, "playerId"))
                 .unwrap_or_default();
+
+            let session_id = sanitize_identifier(&raw_session_id, MAX_ROOM_ID_LEN);
+            let player_id = sanitize_identifier(&raw_player_id, MAX_PLAYER_ID_LEN);
 
             if session_id.is_empty() || player_id.is_empty() {
                 let _ = ack.send(&("Invalid data: sessionId and playerId required",));
                 return;
             }
+
+            leave_internal(&s, &state).await;
 
             let provided_pw = normalize_password(data.password);
 
@@ -398,13 +643,28 @@ async fn on_connect(socket: SocketRef) {
                     }
                 }
 
-                if room.players.len() >= room.max_players {
+                if !room.players.contains_key(&player_id) && room.players.len() >= room.max_players
+                {
                     let _ = ack.send(&("Room full",));
                     return;
                 }
 
-                extra["socketId"] = json!(s.id.to_string());
-                room.players.insert(player_id.clone(), extra);
+                let domain = v_to_string_lossy(&extra, "domain")
+                    .map(|d| sanitize_identifier(&d, MAX_DOMAIN_LEN))
+                    .filter(|d| !d.is_empty())
+                    .unwrap_or_else(|| room.domain.clone());
+
+                let sanitized_extra = build_sanitized_player_extra(
+                    &extra,
+                    &session_id,
+                    &player_id,
+                    &room.room_name,
+                    &room.game_id,
+                    &domain,
+                    &s.id.to_string(),
+                );
+
+                room.players.insert(player_id.clone(), sanitized_extra);
 
                 let snap = room.players.clone();
                 let sids = collect_socket_ids(&snap);
@@ -428,7 +688,8 @@ async fn on_connect(socket: SocketRef) {
             let _ = ack.send(&(Value::Null, json!(players_snapshot.clone())));
 
             let payload = json!(players_snapshot);
-            emit_to_sockets_including_self(&s, &socket_ids_snapshot, "users-updated", &payload).await;
+            emit_to_sockets_including_self(&s, &socket_ids_snapshot, "users-updated", &payload)
+                .await;
         },
     );
 
@@ -439,15 +700,18 @@ async fn on_connect(socket: SocketRef) {
         },
     );
 
-    socket.on_disconnect(
-        |s: SocketRef, SocketState::<AppState>(state)| async move {
-            leave_internal(&s, &state).await;
-        },
-    );
+    socket.on_disconnect(|s: SocketRef, SocketState::<AppState>(state)| async move {
+        leave_internal(&s, &state).await;
+    });
 
     socket.on(
         "chat-message",
         |s: SocketRef, Data::<Value>(data), SocketState::<AppState>(state), ack: AckSender| async move {
+            if json_byte_len(&data) > MAX_CHAT_RAW_BYTES {
+                let _ = ack.send(&(json!({ "ok": false, "error": "Payload too large" }),));
+                return;
+            }
+
             let (session_id, player_id, now) = {
                 let mut index_lock = state.index.write().await;
                 let Some(idx) = index_lock.get_mut(&s.id.to_string()) else {
@@ -456,7 +720,7 @@ async fn on_connect(socket: SocketRef) {
                 };
 
                 let now = now_ms();
-                if now - idx.last_chat_at < 400 {
+                if now.saturating_sub(idx.last_chat_at) < 400 {
                     let _ = ack.send(&(json!({ "ok": false, "error": "Slow down" }),));
                     return;
                 }
@@ -479,15 +743,17 @@ async fn on_connect(socket: SocketRef) {
                 }
             }
 
-            message = message.split_whitespace().collect::<Vec<_>>().join(" ");
-            message = message.chars().take(300).collect();
+            message = sanitize_limited_text(
+                &message.split_whitespace().collect::<Vec<_>>().join(" "),
+                300,
+            );
 
             if message.is_empty() {
                 let _ = ack.send(&(json!({ "ok": false, "error": "Empty message" }),));
                 return;
             }
 
-            to_str = to_str.trim().to_string();
+            to_str = sanitize_identifier(&to_str, MAX_PLAYER_ID_LEN);
             if to_str.is_empty() {
                 to_str = "all".to_string();
             }
@@ -505,6 +771,8 @@ async fn on_connect(socket: SocketRef) {
                 };
 
                 let player_name = v_to_string_lossy(from_player, "player_name")
+                    .map(|n| sanitize_limited_text(&n, MAX_PLAYER_NAME_LEN))
+                    .filter(|n| !n.is_empty())
                     .unwrap_or_else(|| "Unknown".to_string());
 
                 let socket_ids = collect_socket_ids(&room.players);
@@ -521,7 +789,11 @@ async fn on_connect(socket: SocketRef) {
                         let is_socket = room.players.values().any(|p| {
                             p.get("socketId").and_then(|v| v.as_str()) == Some(to_str.as_str())
                         });
-                        if is_socket { Some(to_str.clone()) } else { None }
+                        if is_socket {
+                            Some(to_str.clone())
+                        } else {
+                            None
+                        }
                     }
                 } else {
                     None
@@ -558,31 +830,22 @@ async fn on_connect(socket: SocketRef) {
                 let idx = state.index.read().await;
                 idx.get(&sender).map(|x| x.session_id.clone())
             };
+            let Some(session_id) = session_id_opt else {
+                return;
+            };
 
             let request = data.request_renegotiate.unwrap_or(false);
-            if !request && data.target.is_none() {
+            let target = sanitize_identifier(
+                data.target.as_deref().unwrap_or_default(),
+                MAX_PLAYER_ID_LEN,
+            );
+
+            if target.is_empty() || target == sender {
                 return;
             }
 
-            let target = data.target.clone().unwrap_or_default();
-
-            if data.offer.is_some() {
-                if let Some(session_id) = session_id_opt.clone() {
-                    let mut rooms = state.rooms.write().await;
-                    if let Some(room) = rooms.get_mut(&session_id) {
-                        let exists = room.peers.iter().any(|p| p.source == sender && p.target == target);
-                        if !exists {
-                            room.peers.push(Peer {
-                                source: sender.clone(),
-                                target: target.clone(),
-                            });
-                        }
-                    }
-                }
-            }
-
             let mut m = serde_json::Map::<String, Value>::new();
-            m.insert("sender".into(), json!(sender));
+            m.insert("sender".into(), json!(sender.clone()));
 
             if request {
                 m.insert("requestRenegotiate".into(), json!(true));
@@ -599,13 +862,57 @@ async fn on_connect(socket: SocketRef) {
             }
 
             let payload = Value::Object(m);
-            let _ = s.to(target.clone()).emit("webrtc-signal", &payload).await;
+            if json_byte_len(&payload) > MAX_SIGNAL_PAYLOAD_BYTES {
+                warn!(
+                    sender = sender.as_str(),
+                    "Dropped oversized webrtc-signal payload"
+                );
+                return;
+            }
+
+            let target_in_same_room = {
+                let mut rooms = state.rooms.write().await;
+                let Some(room) = rooms.get_mut(&session_id) else {
+                    return;
+                };
+
+                let is_target_member = room.players.values().any(|p| {
+                    p.get("socketId").and_then(|v| v.as_str()) == Some(target.as_str())
+                });
+
+                if !is_target_member {
+                    return;
+                }
+
+                if payload.get("offer").is_some() && room.peers.len() < MAX_PEERS_PER_ROOM {
+                    let exists = room
+                        .peers
+                        .iter()
+                        .any(|p| p.source == sender && p.target == target);
+                    if !exists {
+                        room.peers.push(Peer {
+                            source: sender.clone(),
+                            target: target.clone(),
+                        });
+                    }
+                }
+
+                true
+            };
+
+            if target_in_same_room {
+                let _ = s.to(target).emit("webrtc-signal", &payload).await;
+            }
         },
     );
 
     socket.on(
         "data-message",
         |s: SocketRef, SocketState::<AppState>(state), Data::<Value>(d)| async move {
+            if json_byte_len(&d) > MAX_DATA_MESSAGE_BYTES {
+                return;
+            }
+
             let session_id = {
                 let idx = state.index.read().await;
                 idx.get(&s.id.to_string()).map(|x| x.session_id.clone())
@@ -614,7 +921,8 @@ async fn on_connect(socket: SocketRef) {
 
             let socket_ids = {
                 let rooms = state.rooms.read().await;
-                rooms.get(&session_id)
+                rooms
+                    .get(&session_id)
                     .map(|r| collect_socket_ids(&r.players))
                     .unwrap_or_default()
             };
@@ -626,6 +934,10 @@ async fn on_connect(socket: SocketRef) {
     socket.on(
         "snapshot",
         |s: SocketRef, SocketState::<AppState>(state), Data::<Value>(d)| async move {
+            if json_byte_len(&d) > MAX_SNAPSHOT_BYTES {
+                return;
+            }
+
             let session_id = {
                 let idx = state.index.read().await;
                 idx.get(&s.id.to_string()).map(|x| x.session_id.clone())
@@ -634,7 +946,8 @@ async fn on_connect(socket: SocketRef) {
 
             let socket_ids = {
                 let rooms = state.rooms.read().await;
-                rooms.get(&session_id)
+                rooms
+                    .get(&session_id)
                     .map(|r| collect_socket_ids(&r.players))
                     .unwrap_or_default()
             };
@@ -646,6 +959,10 @@ async fn on_connect(socket: SocketRef) {
     socket.on(
         "input",
         |s: SocketRef, SocketState::<AppState>(state), Data::<Value>(d)| async move {
+            if json_byte_len(&d) > MAX_INPUT_BYTES {
+                return;
+            }
+
             let session_id = {
                 let idx = state.index.read().await;
                 idx.get(&s.id.to_string()).map(|x| x.session_id.clone())
@@ -654,7 +971,8 @@ async fn on_connect(socket: SocketRef) {
 
             let socket_ids = {
                 let rooms = state.rooms.read().await;
-                rooms.get(&session_id)
+                rooms
+                    .get(&session_id)
                     .map(|r| collect_socket_ids(&r.players))
                     .unwrap_or_default()
             };
@@ -666,10 +984,28 @@ async fn on_connect(socket: SocketRef) {
 
 #[tokio::main]
 async fn main() {
+    let _ = tracing_subscriber::fmt::try_init();
+
+    let (allowed_origin_headers, allowed_origin_set) = parse_allowed_origins();
+    let max_rooms = parse_max_rooms();
+
+    if allowed_origin_set.is_empty() {
+        warn!(
+            "ALLOWED_ORIGINS is unset or empty; CORS and Socket.IO Origin restriction are disabled. Set ALLOWED_ORIGINS (e.g. https://tkpverse.netlify.app,http://localhost:3000) in production."
+        );
+    } else {
+        info!(
+            origins = ?allowed_origin_set,
+            max_rooms = max_rooms,
+            "CORS and Socket.IO Origin restrictions enabled"
+        );
+    }
+
     let state = AppState {
         rooms: Arc::new(RwLock::new(HashMap::new())),
         index: Arc::new(RwLock::new(HashMap::new())),
         games: Arc::new(RwLock::new(HashMap::new())),
+        max_rooms,
     };
 
     let cleanup = state.clone();
@@ -677,33 +1013,70 @@ async fn main() {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         loop {
             interval.tick().await;
-            let mut rooms = cleanup.rooms.write().await;
-            rooms.retain(|_, r| !r.players.is_empty());
+            let active_room_ids: HashSet<String> = {
+                let mut rooms = cleanup.rooms.write().await;
+                rooms.retain(|_, r| !r.players.is_empty());
+                rooms.keys().cloned().collect()
+            };
+
+            let mut index = cleanup.index.write().await;
+            index.retain(|_, entry| active_room_ids.contains(&entry.session_id));
         }
     });
 
-    let (layer, io) = SocketIo::builder().with_state(state.clone()).build_layer();
+    let (layer, io) = SocketIo::builder()
+        .max_payload(512 * 1024)
+        .with_state(state.clone())
+        .build_layer();
     io.ns("/", on_connect);
 
-    let cors = CorsLayer::new()
-        .allow_methods(Any)
-        .allow_headers(Any)
-        .allow_origin(Any);
+    let cors = if allowed_origin_headers.is_empty() {
+        CorsLayer::new()
+            .allow_methods(Any)
+            .allow_headers(Any)
+            .allow_origin(Any)
+    } else {
+        let allowed_for_predicate = allowed_origin_set.clone();
+        CorsLayer::new()
+            .allow_methods(Any)
+            .allow_headers(Any)
+            .allow_origin(AllowOrigin::predicate(move |origin, _| {
+                origin
+                    .to_str()
+                    .ok()
+                    .and_then(normalize_origin)
+                    .map(|norm| allowed_for_predicate.contains(&norm))
+                    .unwrap_or(false)
+            }))
+    };
+
+    let origin_guard = OriginConfig {
+        allowed: Arc::new(allowed_origin_set),
+    };
 
     let app = Router::new()
         .route("/list", get(list_rooms))
         .route("/games", get(games))
         .with_state(state)
         .layer(layer)
+        .layer(middleware::from_fn_with_state(
+            origin_guard,
+            enforce_allowed_origins,
+        ))
         .layer(cors);
 
     let port: u16 = std::env::var("PORT")
-        .unwrap_or_else(|_| "3000".into())
-        .parse()
-        .unwrap();
+        .ok()
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .unwrap_or(3000);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    info!(%addr, max_rooms, "Starting TKPverse Netplay Rust signaling server");
 
-    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
-    axum::serve(listener, app).await.unwrap();
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .expect("Failed to bind TCP listener");
+    axum::serve(listener, app)
+        .await
+        .expect("HTTP server exited with error");
 }

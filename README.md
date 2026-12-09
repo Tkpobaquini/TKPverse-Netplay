@@ -1,33 +1,18 @@
-# Running Your Own Netplay Server
+# TKPverse Netplay Signaling Server (Rust · Render)
 
-This guide explains how to run the Netplay server designed specifically for Emulatorjs.org
+Fork endurecido del servidor de señalización `EmulatorJS-Netplay` (rama `rust`) para TKPverse.
 
----
+## Variables de entorno (Render)
 
-## 1. Prerequisites
+| Variable | Requerida | Valor por defecto | Descripción |
+| :--- | :--- | :--- | :--- |
+| `PORT` | Automática en Render | `3000` | Puerto HTTP/WebSocket donde escucha Axum. |
+| `ALLOWED_ORIGINS` | Recomendada en producción | *(vacía = permite orígenes con advertencia en logs)* | Lista separada por comas de orígenes permitidos en CORS HTTP y handshake WebSocket/Socket.IO, por ejemplo: `https://tkpverse.netlify.app,http://localhost:3000`. |
+| `MAX_ROOMS` | Opcional | `50` | Límite máximo de salas activas simultáneas en memoria. |
 
-- [Rust](https://rust-lang.org/tools/install/)
-- [Git](https://git-scm.com/)
-
----
-
-## 2. Clone the Repository
-
-```bash
-git clone https://github.com/EmulatorJS/EmulatorJS-Netplay --branch rust
-cd EmulatorJS-Netplay
-```
-
----
-
-## 3. Running
+## Compilación local
 
 ```bash
-cargo run
+cargo check
+cargo build --release
 ```
-
----
-
-## 4. Connect
-
-You can now open `http://localhost:4000`
